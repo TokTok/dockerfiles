@@ -43,7 +43,17 @@ in
           boot.specialFileSystems = lib.mkForce { };
           boot.tmp.useTmpfs = true;
           nix.settings.sandbox = false;
-          nix.settings.auto-optimise-store = true;
+
+          # Avoid /nix/store/.links: in Docker overlay2 it saves 1%.
+          nix.settings.auto-optimise-store = false;
+
+          # TokTok's binary cache, so builds whose results aren't on
+          # cache.nixos.org (Android cross GHCs and NDKs above all) don't have
+          # to start again after every container restart.
+          nix.settings.extra-substituters = [ "https://toktok.cachix.org" ];
+          nix.settings.extra-trusted-public-keys = [
+            "toktok.cachix.org-1:ZijcpD+vG99+1uX65TlXaROvLqP//CGCiFlB5OrIGXY="
+          ];
 
           services.journald.settings.Journal = {
             ForwardToConsole = true;
@@ -52,7 +62,7 @@ in
           services.openssh.enable = true;
           services.nscd.enable = false;
 
-          system.stateVersion = "25.11";
+          system.stateVersion = "26.11";
           system.nssModules = lib.mkForce [ ];
 
           systemd.services.systemd-logind.enable = false;
@@ -73,7 +83,7 @@ in
             pkgs.git
             # Needed because coursier (for Kotlin) requires that java is in $PATH.
             pkgs.jdk21_headless
-            pkgs.python311
+            pkgs.python3
           ];
 
           security.sudo.wheelNeedsPassword = false;

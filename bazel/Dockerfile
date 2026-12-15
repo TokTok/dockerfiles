@@ -9,7 +9,7 @@ CMD ["/usr/sbin/init"]
 STOPSIGNAL SIGRTMIN+3
 
 # We need to know where our bash is, because we haven't set up /bin/sh yet.
-ENV NIXOS_VERSION="2786a2a72088ecf32aea5b3ec52099e6a7cff78f"
+ENV NIXOS_VERSION="619c39f6eac5d1ed6b8f073a9414baf7034b2356"
 SHELL ["/nix/store/lfm00fnq66xfgbn099vqckabyl5jllz6-bash-interactive-5.3p20/bin/bash", "-o", "pipefail", "-c"]
 
 # Run activation script (init knows where it is).

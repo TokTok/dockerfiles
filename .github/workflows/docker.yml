@@ -133,6 +133,7 @@ jobs:
           - alpine-static
           - debian
           - fedora
+          - filc-appimage
           - flatpak-builder
           - ubuntu-lts
           - wasm-builder

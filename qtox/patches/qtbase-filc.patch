@@ -1,0 +1,64 @@
+Fil-C compatibility fixes for Qt 6.12 on top of filnix's qt6-base-filc.patch:
+- Wrap QModelIndex::i (changed from quintptr to void *) in
+  Qt::totally_ordered_wrapper for consumers with QT_DISABLE_DEPRECATED_BEFORE >= 6.8.
+- Avoid getauxval(AT_EXECFN) int-to-pointer cast, sigaltstack, and POSIX thread
+  priority scheduling under Fil-C.
+
+diff --git a/src/corelib/itemmodels/qabstractitemmodel.h b/src/corelib/itemmodels/qabstractitemmodel.h
+--- a/src/corelib/itemmodels/qabstractitemmodel.h
++++ b/src/corelib/itemmodels/qabstractitemmodel.h
+@@ -155,8 +155,8 @@ private:
+         if (auto val = Qt::compareThreeWay(lhs.r, rhs.r); !is_eq(val))
+             return val;
+         if (auto val = Qt::compareThreeWay(lhs.c, rhs.c); !is_eq(val))
+             return val;
+-        if (auto val = Qt::compareThreeWay(lhs.i, rhs.i); !is_eq(val))
++        if (auto val = Qt::compareThreeWay(Qt::totally_ordered_wrapper(lhs.i), Qt::totally_ordered_wrapper(rhs.i)); !is_eq(val))
+             return val;
+         if (auto val = Qt::compareThreeWay(lhs.m, rhs.m); !is_eq(val))
+             return val;
+diff --git a/src/corelib/kernel/qcoreapplication.cpp b/src/corelib/kernel/qcoreapplication.cpp
+--- a/src/corelib/kernel/qcoreapplication.cpp
++++ b/src/corelib/kernel/qcoreapplication.cpp
+@@ -2462,7 +2462,7 @@
+ #  elif defined(Q_OS_LINUX)
+     // this includes the Embedded Android builds
+ 
+-#    if QT_CONFIG(getauxval)
++#    if QT_CONFIG(getauxval) && !defined(__FILC__)
+     // AT_EXECFN has been provided since v2.6.27; use it if it is an absolute path
+     if (auto ptr = reinterpret_cast<const char *>(getauxval(AT_EXECFN)); ptr && *ptr == '/')
+         return QFile::decodeName(ptr);
+diff --git a/src/corelib/thread/qthread_unix.cpp b/src/corelib/thread/qthread_unix.cpp
+--- a/src/corelib/thread/qthread_unix.cpp
++++ b/src/corelib/thread/qthread_unix.cpp
+@@ -52,7 +52,7 @@
+ # define SCHED_IDLE    5
+ #endif
+ 
+-#if defined(Q_OS_DARWIN) || !defined(Q_OS_ANDROID) && !defined(Q_OS_OPENBSD) && defined(_POSIX_THREAD_PRIORITY_SCHEDULING) && (_POSIX_THREAD_PRIORITY_SCHEDULING-0 >= 0)
++#if defined(Q_OS_DARWIN) || !defined(Q_OS_ANDROID) && !defined(Q_OS_OPENBSD) && !defined(__FILC__) && defined(_POSIX_THREAD_PRIORITY_SCHEDULING) && (_POSIX_THREAD_PRIORITY_SCHEDULING-0 >= 0)
+ #define QT_HAS_THREAD_PRIORITY_SCHEDULING
+ #endif
+ 
+diff --git a/src/testlib/qtestcrashhandler_unix.cpp b/src/testlib/qtestcrashhandler_unix.cpp
+--- a/src/testlib/qtestcrashhandler_unix.cpp
++++ b/src/testlib/qtestcrashhandler_unix.cpp
+@@ -744,7 +744,7 @@
+ {
+     // tvOS/watchOS both define SA_ONSTACK (in sys/signal.h) but mark sigaltstack() as
+     // unavailable (__WATCHOS_PROHIBITED __TVOS_PROHIBITED in signal.h)
+-#  if defined(SA_ONSTACK) && !defined(Q_OS_TVOS) && !defined(Q_OS_WATCHOS)
++#  if defined(SA_ONSTACK) && !defined(Q_OS_TVOS) && !defined(Q_OS_WATCHOS) && !defined(__FILC__)
+     // Let the signal handlers use an alternate stack
+     // This is necessary if SIGSEGV is to catch a stack overflow
+     auto r = alternateStackSize();
+@@ -772,7 +772,7 @@
+ 
+ void FatalSignalHandler::freeAlternateStack()
+ {
+-#  if defined(SA_ONSTACK) && !defined(Q_OS_TVOS) && !defined(Q_OS_WATCHOS)
++#  if defined(SA_ONSTACK) && !defined(Q_OS_TVOS) && !defined(Q_OS_WATCHOS) && !defined(__FILC__)
+     if (alternateStackBase != MAP_FAILED) {
+         stack_t stack = {};
+         stack.ss_flags = SS_DISABLE;

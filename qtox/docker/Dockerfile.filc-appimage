@@ -1,0 +1,759 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright © 2026 The TokTok team
+
+FROM nixos/nix:latest AS nix-builder
+
+SHELL ["/bin/sh", "-euc"]
+
+RUN printf '%s\n' \
+ 'extra-substituters = https://filc.cachix.org' \
+ 'extra-trusted-public-keys = filc.cachix.org-1:8rA7kXyu1HaJuMTsAKfA9fU/+r8YtLv5KiZ5hfDNZMk=' \
+ 'max-jobs = auto' \
+ >>/etc/nix/nix.conf
+
+COPY filc/filc-env.nix /build/filc/filc-env.nix
+
+RUN nix-build /build/filc/filc-env.nix -A env -o /opt/filc-env \
+ && mkdir -p /export/nix/store /export/opt \
+ && nix-store -qR /opt/filc-env | xargs -I{} cp -a {} /export/nix/store/ \
+ && ln -s "$(readlink -f /opt/filc-env/filcc)" /export/opt/filc-cc \
+ && ln -s "$(readlink -f /opt/filc-env/sysroot)" /export/opt/filc \
+ && cp -rL /opt/filc-env/patches /export/opt/filc-patches
+
+FROM debian:stable-slim AS common
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+ binutils \
+ ca-certificates \
+ ccache \
+ cmake \
+ curl \
+ file \
+ fontconfig-config \
+ fonts-dejavu-core \
+ git \
+ ninja-build \
+ patchelf \
+ pkg-config \
+ python3 \
+ squashfs-tools \
+ wget \
+ xz-utils \
+ && apt-get clean \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=nix-builder /export/nix/store/ /nix/store/
+COPY --from=nix-builder /export/opt/filc-cc /opt/filc-cc
+COPY --from=nix-builder /export/opt/filc /opt/filc
+
+RUN mkdir -p /opt/buildhome/lib/pkgconfig /opt/buildhome/share/pkgconfig \
+ && ln -s lib /opt/buildhome/lib64
+
+ENV CC=/opt/filc-cc/bin/clang CXX=/opt/filc-cc/bin/clang++
+ENV QTDIR=/opt/buildhome/qt
+ENV LANG=C.UTF-8
+ENV PATH=/opt/filc-cc/bin:/opt/buildhome/bin:/opt/buildhome/qt/bin:$PATH
+ENV PKG_CONFIG_PATH=/opt/buildhome/lib/pkgconfig:/opt/buildhome/share/pkgconfig
+ENV PKG_CONFIG_LIBDIR=/opt/buildhome/share/pkgconfig:/opt/filc/lib/pkgconfig:/opt/filc/share/pkgconfig
+ENV CMAKE_PREFIX_PATH=/opt/buildhome:/opt/filc
+ENV NIX_CFLAGS_COMPILE_x86_64_unknown_linux_gnufilc0="-isystem /opt/buildhome/include -isystem /opt/filc/include"
+ENV NIX_LDFLAGS_x86_64_unknown_linux_gnufilc0="-L/opt/buildhome/lib -L/opt/filc/lib -rpath /opt/buildhome/lib -rpath /opt/filc/lib"
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+
+FROM common AS base
+
+# Retry downloads that fail for a moment, e.g. GitHub's occasional HTTP 500.
+# The settings apply while building this image, not in the image itself.
+ENV CURL_HOME=/etc/download-retry
+RUN mkdir -p /etc/download-retry \
+ && printf 'retry = 5\nretry-delay = 10\nretry-connrefused\nretry-all-errors\nfail\n' >/etc/download-retry/.curlrc
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+ autoconf \
+ automake \
+ bison \
+ bzip2 \
+ flex \
+ gettext \
+ gperf \
+ libtool \
+ m4 \
+ make \
+ meson \
+ patch \
+ perl \
+ python3-mako \
+ python3-packaging \
+ python3-yaml \
+ tcl \
+ unzip \
+ && apt-get clean \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=nix-builder /export/opt/filc-patches /opt/filc-patches
+COPY download/common.sh /build/download/
+COPY build_utils.sh /build/
+
+ARG SCRIPT_ARCH=linux-x86_64
+ENV SCRIPT_ARCH=$SCRIPT_ARCH
+
+WORKDIR /src
+
+# ---------------------------------------------------------------------------
+# Stage: X11, XCB, Wayland, xkbcommon, FreeType, Fontconfig, D-Bus
+# ---------------------------------------------------------------------------
+FROM base AS build-x11
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/proto/xorgproto-2026.1.tar.gz) \
+ && cd xorgproto-2026.1 \
+ && ./configure --prefix=/opt/buildhome \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xcb.freedesktop.org/dist/xcb-proto-1.17.0.tar.gz) \
+ && cd xcb-proto-1.17.0 \
+ && ./configure --prefix=/opt/buildhome \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/util/util-macros-1.20.2.tar.gz) \
+ && cd util-macros-1.20.2 \
+ && ./configure --prefix=/opt/buildhome \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xcb.freedesktop.org/dist/libpthread-stubs-0.5.tar.gz) \
+ && cd libpthread-stubs-0.5 \
+ && ./configure --prefix=/opt/buildhome \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/lib/libXau-1.0.12.tar.gz) \
+ && cd libXau-1.0.12 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xcb.freedesktop.org/dist/libxcb-1.17.0.tar.gz) \
+ && cd libxcb-1.17.0 \
+ && ./configure --prefix=/opt/buildhome --enable-xkb --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/lib/xtrans-1.6.0.tar.gz) \
+ && cd xtrans-1.6.0 \
+ && ./configure --prefix=/opt/buildhome \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/lib/libX11-1.8.14.tar.gz) \
+ && cd libX11-1.8.14 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/lib/libXrender-0.9.13.tar.gz) \
+ && cd libXrender-0.9.13 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/lib/libXext-1.3.7.tar.gz) \
+ && cd libXext-1.3.7 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/lib/libXrandr-1.5.5.tar.gz) \
+ && cd libXrandr-1.5.5 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/lib/libXfixes-6.0.2.tar.gz) \
+ && cd libXfixes-6.0.2 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/lib/libXcursor-1.2.3.tar.gz) \
+ && cd libXcursor-1.2.3 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/lib/libXi-1.8.4.tar.gz) \
+ && cd libXi-1.8.4 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xorg.freedesktop.org/archive/individual/lib/libXScrnSaver-1.2.5.tar.gz) \
+ && cd libXScrnSaver-1.2.5 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xcb.freedesktop.org/dist/xcb-util-renderutil-0.3.10.tar.gz) \
+ && cd xcb-util-renderutil-0.3.10 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xcb.freedesktop.org/dist/xcb-util-0.4.1.tar.gz) \
+ && cd xcb-util-0.4.1 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xcb.freedesktop.org/dist/xcb-util-image-0.4.1.tar.gz) \
+ && cd xcb-util-image-0.4.1 \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xcb.freedesktop.org/dist/xcb-util-cursor-0.1.6.tar.gz) \
+ && cd xcb-util-cursor-0.1.6 \
+ && sed -i 's/for ac_symprfx in "" "_"; do/for ac_symprfx in "pizlonated_"; do/g' configure \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xcb.freedesktop.org/dist/xcb-util-keysyms-0.4.1.tar.gz) \
+ && cd xcb-util-keysyms-0.4.1 \
+ && sed -i 's/for ac_symprfx in "" "_"; do/for ac_symprfx in "pizlonated_"; do/g' configure \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://xcb.freedesktop.org/dist/xcb-util-wm-0.4.2.tar.gz) \
+ && cd xcb-util-wm-0.4.2 \
+ && sed -i 's/for ac_symprfx in "" "_"; do/for ac_symprfx in "pizlonated_"; do/g' configure \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar Jxf <(curl -L https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.26.0/downloads/wayland-1.26.0.tar.xz) \
+ && cd wayland-1.26.0 \
+ && patch -p1 < /opt/filc-patches/wayland-1.24.0.patch \
+ && meson setup _build \
+    --prefix=/opt/buildhome \
+    --libdir=lib \
+    --buildtype=release \
+    -Ddocumentation=false \
+    -Dtests=false \
+ && ninja -C _build install \
+ && rm -rf /src/*
+
+RUN tar Jxf <(curl -L https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz) \
+ && cd wayland-protocols-1.50 \
+ && meson setup _build \
+    --prefix=/opt/buildhome \
+    --libdir=lib \
+    -Dtests=false \
+ && ninja -C _build install \
+ && rm -rf /src/*
+
+# Meson strips /opt/buildhome/lib from RUNPATH on install; restore it so
+# uninstalled test binaries can run directly inside the container.
+RUN tar zxf <(curl -L https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.13.2.tar.gz) \
+ && cd libxkbcommon-xkbcommon-1.13.2 \
+ && patch -p1 < /opt/filc-patches/libxkbcommon-version-scripts.patch \
+ && meson setup _build \
+    --prefix=/opt/buildhome \
+    --libdir=lib \
+    --buildtype=release \
+    -Denable-docs=false \
+    -Denable-tools=false \
+    -Denable-x11=true \
+    -Denable-wayland=true \
+    -Denable-xkbregistry=false \
+    -Dxkb-config-root=/usr/share/X11/xkb \
+    -Dx-locale-root=/usr/share/X11/locale \
+    -Dsysconfdir=/etc \
+ && meson compile -C _build xkbcommon xkbcommon-x11 \
+ && meson install -C _build --no-rebuild \
+ && patchelf --add-rpath /opt/buildhome/lib "$(readlink -f /opt/buildhome/lib/libxkbcommon-x11.so)" \
+ && rm -rf /src/*
+
+RUN tar Jxf <(curl -L https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz) \
+ && cd freetype-2.14.3 \
+ && meson setup _build \
+    --prefix=/opt/buildhome \
+    --libdir=lib \
+    --buildtype=release \
+    -Dpng=disabled \
+    -Dharfbuzz=disabled \
+    -Dbrotli=disabled \
+    -Dzlib=enabled \
+    -Dbzip2=enabled \
+ && ninja -C _build install \
+ && rm -rf /src/*
+
+RUN tar Jxf <(curl -L https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.3/fontconfig-2.18.3.tar.xz) \
+ && cd fontconfig-2.18.3 \
+ && patch -p1 < /opt/filc-patches/fontconfig-2.18-filc.patch \
+ && sed -i 's/ftglue\.lo/ftglue.lo fcfilc.lo/' src/Makefile.in \
+ && sed -i 's/for ac_symprfx in "" "_"; do/for ac_symprfx in "pizlonated_"; do/g' configure \
+ && ./configure \
+    --prefix=/opt/buildhome \
+    --sysconfdir=/etc \
+    --localstatedir=/var \
+    --disable-docs \
+    --disable-nls \
+    --disable-cache-build \
+    --disable-static \
+    --enable-shared \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar Jxf <(curl -L https://dbus.freedesktop.org/releases/dbus/dbus-1.16.2.tar.xz) \
+ && cd dbus-1.16.2 \
+ && patch -p1 < /opt/filc-patches/dbus-1.16.2.patch \
+ && meson setup _build \
+    --prefix=/opt/buildhome \
+    --libdir=lib \
+    --buildtype=release \
+    -Dtools=false \
+    -Dapparmor=disabled \
+    -Dselinux=disabled \
+    -Dsystemd=disabled \
+    -Dmodular_tests=disabled \
+ && ninja -C _build install \
+ && rm -rf /src/*
+
+# ---------------------------------------------------------------------------
+# Stage: Toxcore and its codecs (libsodium, opus, libvpx, c-toxcore)
+# ---------------------------------------------------------------------------
+FROM base AS build-toxcore
+
+COPY download/download_sodium.sh /build/download/
+COPY patches/sodium.patch patches/sodium-filc.patch /build/patches/
+RUN mkdir -p /src/sodium \
+ && cd /src/sodium \
+ && /build/download/download_sodium.sh \
+ && patch -p1 < /build/patches/sodium.patch \
+ && patch -p1 < /build/patches/sodium-filc.patch \
+ && RENAME_CFLAGS="" \
+ && for sym in blake2b blake2b_final blake2b_init blake2b_init_key blake2b_init_param blake2b_update; do \
+      RENAME_CFLAGS="$RENAME_CFLAGS -D$sym=sodium_$sym"; \
+    done \
+ && ./configure \
+    --prefix=/opt/buildhome \
+    --disable-asm \
+    --disable-pie \
+    --disable-static \
+    --enable-shared \
+    CFLAGS="-O3 -fPIC $RENAME_CFLAGS" \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/sodium
+
+COPY download/download_opus.sh /build/download/
+RUN mkdir -p /src/opus \
+ && cd /src/opus \
+ && /build/download/download_opus.sh \
+ && ./configure \
+    --prefix=/opt/buildhome \
+    --disable-asm \
+    --disable-intrinsics \
+    --disable-rtcd \
+    --disable-static \
+    --enable-shared \
+    --disable-extra-programs \
+    --disable-doc \
+    CFLAGS="-O2 -fPIC -g0" \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/opus
+
+COPY download/download_vpx.sh /build/download/
+COPY patches/vpx.patch patches/vpx-filc.patch /build/patches/
+RUN mkdir -p /src/vpx \
+ && cd /src/vpx \
+ && /build/download/download_vpx.sh \
+ && patch -p1 < /build/patches/vpx.patch \
+ && patch -p1 < /build/patches/vpx-filc.patch \
+ && LD="$CC" CFLAGS="-O2" CXXFLAGS="-O2" ./configure \
+    --target=generic-gnu \
+    --prefix=/opt/buildhome \
+    --disable-static \
+    --enable-shared \
+    --disable-examples \
+    --disable-tools \
+    --disable-docs \
+    --disable-unit-tests \
+    --enable-pic \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/vpx
+
+COPY download/download_toxcore.sh /build/download/
+COPY build_toxcore.sh /build/
+RUN mkdir -p /src/toxcore \
+ && cd /src/toxcore \
+ && /build/build_toxcore.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && rm -rf /src/toxcore
+
+# ---------------------------------------------------------------------------
+# Stage: Standalone C/C++ deps (libexif, qrencode, sqlcipher, hunspell)
+# ---------------------------------------------------------------------------
+FROM base AS build-deps
+
+COPY download/download_libexif.sh /build/download/
+COPY build_libexif.sh /build/
+RUN mkdir -p /src/exif \
+ && cd /src/exif \
+ && /build/build_libexif.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && rm -rf /src/exif
+
+COPY download/download_qrencode.sh /build/download/
+COPY build_qrencode.sh /build/
+RUN mkdir -p /src/qrencode \
+ && cd /src/qrencode \
+ && /build/build_qrencode.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && rm -rf /src/qrencode
+
+COPY download/download_sqlcipher.sh /build/download/
+COPY patches/sqlcipher-filc.patch /build/patches/
+RUN mkdir -p /src/sqlcipher \
+ && cd /src/sqlcipher \
+ && /build/download/download_sqlcipher.sh \
+ && patch -p1 < /build/patches/sqlcipher-filc.patch \
+ && ./configure \
+    --prefix=/opt/buildhome \
+    --disable-static \
+    --enable-shared \
+    --disable-tcl \
+    --with-tempstore=yes \
+    CFLAGS="-O2 -g0 -DSQLITE_HAS_CODEC -DSQLITE_EXTRA_INIT=sqlcipher_extra_init -DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown" \
+    LDFLAGS="-lcrypto" \
+ && make -j"$(nproc)" \
+ && make install \
+ && sed -e "s/^Name: SQLite$/Name: SQLCipher/" -e "s/^Libs: .*/& -lcrypto/" \
+    /opt/buildhome/lib/pkgconfig/sqlite3.pc > /opt/buildhome/lib/pkgconfig/sqlcipher.pc \
+ && rm -rf /src/sqlcipher
+
+COPY download/download_hunspell.sh /build/download/
+COPY build_hunspell.sh /build/
+RUN mkdir -p /src/hunspell \
+ && cd /src/hunspell \
+ && /build/build_hunspell.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && rm -rf /src/hunspell
+
+# ---------------------------------------------------------------------------
+# Stage: Audio (alsa-lib, libsndfile, client-only pulseaudio, openal-soft)
+# ---------------------------------------------------------------------------
+FROM build-x11 AS build-audio
+
+RUN tar zxf <(curl -L https://github.com/alsa-project/alsa-lib/archive/refs/tags/v1.2.16.1.tar.gz) \
+ && cd alsa-lib-1.2.16.1 \
+ && patch -p1 < /opt/filc-patches/alsa-link-warning.patch \
+ && patch -p1 < /opt/filc-patches/alsa-seq-unpacked-pointers.patch \
+ && sed -i 's/#if defined(HAVE_LIBDL) && defined(__GLIBC__) && !defined(__UCLIBC__)/& \&\& !defined(__FILC__)/' src/dlmisc.c \
+ && autoreconf -fi \
+ && sed -i 's/for ac_symprfx in "" "_"; do/for ac_symprfx in "pizlonated_"; do/g' configure \
+ && ./configure --prefix=/opt/buildhome --disable-static --enable-shared --disable-python \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar Jxf <(curl -L https://github.com/libsndfile/libsndfile/releases/download/1.2.2/libsndfile-1.2.2.tar.xz) \
+ && cd libsndfile-1.2.2 \
+ && sed -i '/--version-script/d' CMakeLists.txt \
+ && cmake \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/opt/buildhome \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DBUILD_SHARED_LIBS=ON \
+    -DBUILD_TESTING=OFF \
+    -DBUILD_EXAMPLES=OFF \
+    -DBUILD_PROGRAMS=OFF \
+    -DENABLE_EXTERNAL_LIBS=OFF \
+    -GNinja \
+    -B_build \
+    . \
+ && cmake --build _build \
+ && cmake --install _build \
+ && rm -rf /src/*
+
+# Meson strips /opt/buildhome/lib from RUNPATH on install; restore it so
+# uninstalled test binaries can run directly inside the container.
+RUN tar Jxf <(curl -L https://freedesktop.org/software/pulseaudio/releases/pulseaudio-17.0.tar.xz) \
+ && cd pulseaudio-17.0 \
+ && patch -p1 < /opt/filc-patches/pulseaudio-17.0.patch \
+ && sed -i 's|/\* get standard level \*/|return;|' src/pulsecore/cpu-x86.c \
+ && meson setup _build \
+    --prefix=/opt/buildhome \
+    --libdir=lib \
+    --buildtype=release \
+    -Ddaemon=false \
+    -Dclient=true \
+    -Ddoxygen=false \
+    -Dman=false \
+    -Dtests=false \
+    -Dglib=disabled \
+    -Dgtk=disabled \
+    -Dx11=disabled \
+    -Dasyncns=disabled \
+    -Dsystemd=disabled \
+    -Dvalgrind=disabled \
+    -Dbashcompletiondir=no \
+    -Dzshcompletiondir=no \
+ && ninja -C _build install \
+ && patchelf --add-rpath /opt/buildhome/lib /opt/buildhome/lib/pulseaudio/libpulsecommon-*.so \
+ && rm -rf /src/*
+
+COPY download/download_openal.sh /build/download/
+RUN mkdir -p /src/openal \
+ && cd /src/openal \
+ && /build/download/download_openal.sh \
+ && cmake -Wno-dev \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/opt/buildhome \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DLIBTYPE=SHARED \
+    -DALSOFT_EXAMPLES=OFF \
+    -DALSOFT_UTILS=OFF \
+    -DALSOFT_DLOPEN=OFF \
+    -DALSOFT_ENABLE_MODULES=OFF \
+    -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+    -DALSOFT_REQUIRE_ALSA=TRUE \
+    -DALSOFT_REQUIRE_PULSEAUDIO=TRUE \
+    -DALSOFT_BACKEND_PIPEWIRE=OFF \
+    -DHAVE_WFUNCTION_EFFECTS=OFF \
+    -GNinja \
+    -B_build \
+    . \
+ && cmake --build _build \
+ && cmake --install _build \
+ && rm -rf /src/openal
+
+# ---------------------------------------------------------------------------
+# Stage: FFmpeg (with XCB screen capture, no x86 asm)
+# ---------------------------------------------------------------------------
+FROM build-x11 AS build-av
+
+COPY download/download_ffmpeg.sh /build/download/
+COPY patches/ffmpeg-filc.patch /build/patches/
+RUN mkdir -p /src/ffmpeg \
+ && cd /src/ffmpeg \
+ && /build/download/download_ffmpeg.sh \
+ && patch -p1 < /build/patches/ffmpeg-filc.patch \
+ && ./configure \
+    --prefix=/opt/buildhome \
+    --cc="$CC" \
+    --cxx="$CXX" \
+    --enable-gpl \
+    --disable-static \
+    --enable-shared \
+    --disable-asm \
+    --disable-inline-asm \
+    --disable-x86asm \
+    --pkg-config=pkg-config \
+    --extra-cflags="-O2 -g0" \
+    --disable-debug \
+    --disable-programs \
+    --disable-protocols \
+    --disable-doc \
+    --disable-sdl2 \
+    --disable-avfilter \
+    --disable-filters \
+    --disable-iconv \
+    --disable-network \
+    --disable-muxers \
+    --disable-swresample \
+    --disable-swscale-alpha \
+    --disable-dwt \
+    --disable-lsp \
+    --disable-faan \
+    --disable-vaapi \
+    --disable-vdpau \
+    --disable-zlib \
+    --disable-xlib \
+    --disable-bzlib \
+    --disable-lzma \
+    --disable-encoders \
+    --disable-decoders \
+    --disable-demuxers \
+    --disable-parsers \
+    --disable-bsfs \
+    --enable-demuxer=h264 \
+    --enable-demuxer=mjpeg \
+    --enable-parser=h264 \
+    --enable-parser=mjpeg \
+    --enable-decoder=h264 \
+    --enable-decoder=mjpeg \
+    --enable-decoder=rawvideo \
+    --enable-libxcb \
+    --enable-libxcb-shm \
+    --enable-libxcb-xfixes \
+    --enable-libxcb-shape \
+    || (cat ffbuild/config.log && false) \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/ffmpeg
+
+# ---------------------------------------------------------------------------
+# Stage: Qt 6.12 + KDE Frameworks (Sonnet, KImageFormats)
+# ---------------------------------------------------------------------------
+FROM build-x11 AS build-qt
+
+COPY --from=build-deps /opt/buildhome/ /opt/buildhome/
+
+COPY download/version_qt.sh /build/download/
+COPY download/download_qtbase.sh /build/download/
+COPY patches/qtbase-filc.patch /build/patches/
+# Keep qt_prfxpath in QtCore so appimagetool can patch it for relocatable Qt 6.12.
+RUN mkdir -p /src/qtbase \
+ && cd /src/qtbase \
+ && MACOS_MINIMUM_SUPPORTED_VERSION="" /build/download/download_qtbase.sh \
+ && patch -p1 < /opt/filc-patches/qt6-base-filc.patch \
+ && patch -p1 < /build/patches/qtbase-filc.patch \
+ && patch -p1 < /opt/filc-patches/qt6-container-rotate-filc.patch \
+ && patch -p1 < /opt/filc-patches/qt5-forkfd-fork.patch \
+ && sed -i -e 's/^static const char qt_configure_prefix_path_str/[[gnu::used]] &/' \
+    src/corelib/global/qconfig.cpp.in \
+ && mkdir _build && cd _build \
+ && CXXFLAGS="-DQT_MESSAGELOGCONTEXT" ../configure \
+    -prefix /opt/buildhome/qt \
+    -appstore-compliant \
+    -release \
+    -force-asserts \
+    -shared \
+    -no-force-debug-info \
+    -qt-doubleconversion \
+    -qt-harfbuzz \
+    -qt-libjpeg \
+    -qt-libpng \
+    -system-pcre \
+    -system-zlib \
+    -feature-wayland \
+    -feature-zstd \
+    -no-feature-androiddeployqt \
+    -no-feature-brotli \
+    -no-feature-macdeployqt \
+    -no-feature-printsupport \
+    -no-feature-qmake \
+    -no-feature-sql \
+    -no-glib \
+    -no-opengl \
+    -fontconfig \
+    -dbus-linked \
+    -openssl-linked \
+    -opensource -confirm-license \
+    -pch \
+    -xcb \
+    -- \
+    -DCMAKE_PREFIX_PATH="/opt/buildhome;/opt/filc" \
+    -DCMAKE_IGNORE_PATH="/usr/include;/usr/include/x86_64-linux-gnu;/usr/lib;/usr/lib/x86_64-linux-gnu" \
+    -DFEATURE_version_tagging=OFF \
+    -DHAVE_LD_VERSION_SCRIPT=OFF \
+    -DFEATURE_forkfd_pidfd=OFF \
+    -DTEST_xcb_syslibs=TRUE \
+    -Wno-dev \
+ && cat config.summary \
+ && cmake --build . \
+ && cmake --install . \
+ && rm -rf /src/qtbase
+
+COPY download/download_qttools.sh /build/download/
+COPY build_qttools.sh /build/
+RUN mkdir -p /src/qttools \
+ && cd /src/qttools \
+ && /build/build_qttools.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && rm -rf /src/qttools
+
+COPY download/download_qtsvg.sh /build/download/
+COPY build_qtsvg.sh /build/
+RUN mkdir -p /src/qtsvg \
+ && cd /src/qtsvg \
+ && /build/build_qtsvg.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && rm -rf /src/qtsvg
+
+COPY download/download_qtimageformats.sh /build/download/
+COPY build_qtimageformats.sh /build/
+RUN mkdir -p /src/qtimageformats \
+ && cd /src/qtimageformats \
+ && /build/build_qtimageformats.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && rm -rf /src/qtimageformats
+
+COPY download/download_qtwayland.sh /build/download/
+COPY build_qtwayland_linux.sh /build/
+RUN mkdir -p /src/qtwayland \
+ && cd /src/qtwayland \
+ && /build/build_qtwayland_linux.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && rm -rf /src/qtwayland
+
+COPY download/download_extra_cmake_modules.sh /build/download/
+COPY build_extra_cmake_modules.sh /build/
+RUN mkdir -p /src/ecm \
+ && cd /src/ecm \
+ && /build/build_extra_cmake_modules.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && rm -rf /src/ecm
+
+COPY download/download_sonnet.sh /build/download/
+COPY build_sonnet.sh /build/
+RUN mkdir -p /src/sonnet \
+ && cd /src/sonnet \
+ && /build/build_sonnet.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && rm -rf /src/sonnet
+
+COPY download/download_kimageformats.sh /build/download/
+COPY build_kimageformats.sh /build/
+RUN mkdir -p /src/kimageformats \
+ && cd /src/kimageformats \
+ && /build/build_kimageformats.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && rm -rf /src/kimageformats
+
+# We're selective about KDE image format plugins for security reasons. We only
+# include the ones we've tested (e.g. with fuzzing).
+RUN mkdir /opt/buildhome/tmp \
+ && for fmt in qoi; do \
+      cp "/opt/buildhome/qt/plugins/imageformats/kimg_$fmt.so" /opt/buildhome/tmp; \
+    done \
+ && rm -f /opt/buildhome/qt/plugins/imageformats/kimg_* \
+ && mv /opt/buildhome/tmp/* /opt/buildhome/qt/plugins/imageformats/ \
+ && rmdir /opt/buildhome/tmp
+
+# ---------------------------------------------------------------------------
+# Final runtime/builder image
+# ---------------------------------------------------------------------------
+FROM common
+
+COPY --from=build-qt /opt/buildhome/ /opt/buildhome/
+COPY --from=build-toxcore /opt/buildhome/ /opt/buildhome/
+COPY --from=build-audio /opt/buildhome/ /opt/buildhome/
+COPY --from=build-av /opt/buildhome/ /opt/buildhome/
+
+WORKDIR /qtox
+ENV HOME=/qtox

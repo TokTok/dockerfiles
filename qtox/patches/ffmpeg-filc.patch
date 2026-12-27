@@ -1,0 +1,125 @@
+Preserve pointer capabilities under Fil-C in swscale uops, libavutil
+av_log_callback, and libavformat device list registration.
+
+diff --git a/libavutil/log.c b/libavutil/log.c
+--- a/libavutil/log.c
++++ b/libavutil/log.c
+@@ -438,7 +438,8 @@ end:
+     ff_mutex_unlock(&mutex);
+ }
+ 
+-static atomic_uintptr_t av_log_callback = (uintptr_t)av_log_default_callback;
++typedef void (*av_log_callback_fn)(void*, int, const char*, va_list);
++static _Atomic av_log_callback_fn av_log_callback = av_log_default_callback;
+ 
+ void av_log(void* avcl, int level, const char *fmt, ...)
+ {
+@@ -460,8 +461,8 @@ void av_log_once(void* avcl, int initial_level, int subsequent_level, int *state
+ void av_vlog(void* avcl, int level, const char *fmt, va_list vl)
+ {
+     AVClass* avc = avcl ? *(AVClass **) avcl : NULL;
+-    void (*log_callback)(void*, int, const char*, va_list) =
+-        (void *)atomic_load_explicit(&av_log_callback, memory_order_relaxed);
++    av_log_callback_fn log_callback =
++        atomic_load_explicit(&av_log_callback, memory_order_relaxed);
+     if (avc && avc->version >= (50 << 16 | 15 << 8 | 2) &&
+         avc->log_level_offset_offset && level >= AV_LOG_FATAL)
+         level += *(int *) (((uint8_t *) avcl) + avc->log_level_offset_offset);
+@@ -491,7 +492,7 @@ int av_log_get_flags(void)
+ 
+ void av_log_set_callback(void (*callback)(void*, int, const char*, va_list))
+ {
+-    atomic_store_explicit(&av_log_callback, (uintptr_t)callback, memory_order_relaxed);
++    atomic_store_explicit(&av_log_callback, callback, memory_order_relaxed);
+ }
+ 
+ static void missing_feature_sample(int sample, void *avc, const char *msg,
+diff --git a/libavformat/allformats.c b/libavformat/allformats.c
+--- a/libavformat/allformats.c
++++ b/libavformat/allformats.c
+@@ -589,20 +589,19 @@ extern const FFInputFormat  ff_vapoursynth_demuxer;
+ #include "libavformat/muxer_list.c"
+ #include "libavformat/demuxer_list.c"
+ 
+-static atomic_uintptr_t indev_list_intptr  = 0;
+-static atomic_uintptr_t outdev_list_intptr = 0;
++static const FFInputFormat *const *_Atomic indev_list_ptr  = NULL;
++static const FFOutputFormat *const *_Atomic outdev_list_ptr = NULL;
+ 
+ const AVOutputFormat *av_muxer_iterate(void **opaque)
+ {
+     static const uintptr_t size = sizeof(muxer_list)/sizeof(muxer_list[0]) - 1;
+     uintptr_t i = (uintptr_t)*opaque;
+     const FFOutputFormat *f = NULL;
+-    uintptr_t tmp;
++    const FFOutputFormat *const *outdev_list;
+ 
+     if (i < size) {
+         f = muxer_list[i];
+-    } else if (tmp = atomic_load_explicit(&outdev_list_intptr, memory_order_relaxed)) {
+-        const FFOutputFormat *const *outdev_list = (const FFOutputFormat *const *)tmp;
++    } else if ((outdev_list = atomic_load_explicit(&outdev_list_ptr, memory_order_relaxed))) {
+         f = outdev_list[i - size];
+     }
+ 
+@@ -618,12 +617,11 @@ const AVInputFormat *av_demuxer_iterate(void **opaque)
+     static const uintptr_t size = sizeof(demuxer_list)/sizeof(demuxer_list[0]) - 1;
+     uintptr_t i = (uintptr_t)*opaque;
+     const FFInputFormat *f = NULL;
+-    uintptr_t tmp;
++    const FFInputFormat *const *indev_list;
+ 
+     if (i < size) {
+         f = demuxer_list[i];
+-    } else if (tmp = atomic_load_explicit(&indev_list_intptr, memory_order_relaxed)) {
+-        const FFInputFormat *const *indev_list = (const FFInputFormat *const *)tmp;
++    } else if ((indev_list = atomic_load_explicit(&indev_list_ptr, memory_order_relaxed))) {
+         f = indev_list[i - size];
+     }
+ 
+@@ -636,6 +634,6 @@ const AVInputFormat *av_demuxer_iterate(void **opaque)
+ 
+ void avpriv_register_devices(const FFOutputFormat * const o[], const FFInputFormat * const i[])
+ {
+-    atomic_store_explicit(&outdev_list_intptr, (uintptr_t)o, memory_order_relaxed);
+-    atomic_store_explicit(&indev_list_intptr,  (uintptr_t)i, memory_order_relaxed);
++    atomic_store_explicit(&outdev_list_ptr, o, memory_order_relaxed);
++    atomic_store_explicit(&indev_list_ptr,  i, memory_order_relaxed);
+ }
+diff --git a/libswscale/uops_tmpl.h b/libswscale/uops_tmpl.h
+--- a/libswscale/uops_tmpl.h
++++ b/libswscale/uops_tmpl.h
+@@ -55,8 +55,8 @@
+  * directly incremented by the corresponding read/write functions.
+  */
+ typedef struct SwsOpIter {
+-    uintptr_t in[4];
+-    uintptr_t out[4];
++    uint8_t *in[4];
++    uint8_t *out[4];
+     int x, y;
+ 
+     /* Link back to per-slice execution context */
+@@ -80,7 +80,7 @@
+ #define bitfn(name, ext)  bitfn2(name, ext)
+ #define fn(name)          bitfn(name, PX)
+ 
+-#define bump_ptr(ptr, bump) ((pixel_t *) ((uintptr_t) (ptr) + (bump)))
++#define bump_ptr(ptr, bump) ((pixel_t *) ((uint8_t *) (ptr) + (bump)))
+ 
+ /* Helpers for dealing with component masks */
+ #define X SWS_COMP_TEST(mask, 0)
+diff --git a/libswscale/uops_backend.c b/libswscale/uops_backend.c
+--- a/libswscale/uops_backend.c
++++ b/libswscale/uops_backend.c
+@@ -118,8 +118,8 @@
+     SwsOpIter *iter = &iterdata; /* for CONTINUE() macro to work */
+     iter->exec = exec;
+     for (int i = 0; i < 4; i++) {
+-        iter->in[i]  = (uintptr_t) exec->in[i];
+-        iter->out[i] = (uintptr_t) exec->out[i];
++        iter->in[i]  = (uint8_t *) exec->in[i];
++        iter->out[i] = exec->out[i];
+     }
+ 
+     for (iter->y = y_start; iter->y < y_end; iter->y++) {

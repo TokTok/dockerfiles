@@ -3,6 +3,8 @@ Fil-C compatibility fixes for Qt 6.12 on top of filnix's qt6-base-filc.patch:
   Qt::totally_ordered_wrapper for consumers with QT_DISABLE_DEPRECATED_BEFORE >= 6.8.
 - Avoid getauxval(AT_EXECFN) int-to-pointer cast, sigaltstack, and POSIX thread
   priority scheduling under Fil-C.
+- Reset sockAddrSize before getpeername() in QNativeSocketEnginePrivate::fetchConnectionParameters()
+  so a preceding getsockname() on a long AF_UNIX path cannot leave sockAddrSize > sizeof(sa).
 
 diff --git a/src/corelib/itemmodels/qabstractitemmodel.h b/src/corelib/itemmodels/qabstractitemmodel.h
 --- a/src/corelib/itemmodels/qabstractitemmodel.h
@@ -62,3 +64,14 @@ diff --git a/src/testlib/qtestcrashhandler_unix.cpp b/src/testlib/qtestcrashhand
      if (alternateStackBase != MAP_FAILED) {
          stack_t stack = {};
          stack.ss_flags = SS_DISABLE;
+diff --git a/src/network/socket/qnativesocketengine_unix.cpp b/src/network/socket/qnativesocketengine_unix.cpp
+--- a/src/network/socket/qnativesocketengine_unix.cpp
++++ b/src/network/socket/qnativesocketengine_unix.cpp
+@@ -1289,6 +1289,7 @@
+ #endif
+ 
+     // Determine the remote address
++    sockAddrSize = sizeof(sa);
+     bool connected = ::getpeername(socketDescriptor, &sa.a, &sockAddrSize) == 0;
+     if (connected) {
+         qt_socket_getPortAndAddress(&sa, &peerPort, &peerAddress);

@@ -1,0 +1,453 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright © 2026 The TokTok team
+
+# Cross-compile Fil-C aarch64 (musl, static-PIE, 16KB-aligned) dependencies and
+# headless Qt 6.12 for the Android Tox service subprocess, then layer them onto
+# the standard arm64-v8a Android builder image.
+
+FROM ghcr.io/toktok/qtox:host-qt_6.12.0 AS host-qt
+
+FROM ubuntu:26.04 AS filc-base
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Retry downloads that fail for a moment, e.g. GitHub's occasional HTTP 500.
+# The settings apply while building this image, not in the image itself.
+ENV CURL_HOME=/etc/download-retry
+RUN mkdir -p /etc/download-retry \
+ && printf 'retry = 5\nretry-delay = 10\nretry-connrefused\nretry-all-errors\nfail\n' >/etc/download-retry/.curlrc
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+ autoconf \
+ automake \
+ bzip2 \
+ ca-certificates \
+ cmake \
+ curl \
+ libtool \
+ linux-libc-dev-arm64-cross \
+ lld \
+ llvm \
+ make \
+ ninja-build \
+ patch \
+ perl \
+ pkg-config \
+ python3 \
+ tcl \
+ xz-utils \
+ && apt-get clean \
+ && rm -rf /var/lib/apt/lists/*
+
+# Assemble an x86_64 -> aarch64 Fil-C cross-toolchain from official v0.687
+# releases: x86_64 host clang (which includes the AArch64 Fil-C backend) paired
+# with the aarch64 musl/libpizlo pizfix sysroot.
+ARG FILC_VERSION=0.687
+RUN mkdir -p /tmp/filc /opt/filc-aarch64/build /opt/filc-aarch64/bin /opt/filc-sysroot/lib/pkgconfig \
+ && tar Jxf <(curl -L "https://github.com/pizlonator/fil-c/releases/download/v${FILC_VERSION}/filc-${FILC_VERSION}-linux-x86_64.tar.xz") -C /tmp/filc \
+ && tar Jxf <(curl -L "https://github.com/pizlonator/fil-c/releases/download/v${FILC_VERSION}/filc-${FILC_VERSION}-linux-aarch64.tar.xz") -C /tmp/filc \
+ && cp -al "/tmp/filc/filc-${FILC_VERSION}-linux-x86_64/build/bin" /opt/filc-aarch64/build/bin \
+ && mv "/tmp/filc/filc-${FILC_VERSION}-linux-aarch64/build/include" /opt/filc-aarch64/build/include \
+ && mv "/tmp/filc/filc-${FILC_VERSION}-linux-aarch64/build/lib" /opt/filc-aarch64/build/lib \
+ && mv "/tmp/filc/filc-${FILC_VERSION}-linux-aarch64/pizfix" /opt/filc-aarch64/pizfix \
+ && cp -a /usr/aarch64-linux-gnu/include/asm /usr/aarch64-linux-gnu/include/asm-generic /usr/aarch64-linux-gnu/include/linux /opt/filc-aarch64/pizfix/include/ \
+ && rm -rf /tmp/filc \
+ && for name in clang clang++; do \
+      printf '#!/bin/sh\nlink=-fuse-ld=lld\nfor a in "$@"; do case "$a" in -c|-S|-E|-M|-MM) link= ;; esac; done\nexec /opt/filc-aarch64/build/bin/%s --target=aarch64-unknown-linux-gnu $link "$@"\n' "$name" \
+        >"/opt/filc-aarch64/bin/aarch64-unknown-linux-gnu-$name"; \
+    done \
+ && for tool in ar nm objcopy objdump ranlib strip; do \
+      printf '#!/bin/sh\nexec llvm-%s "$@"\n' "$tool" >"/opt/filc-aarch64/bin/aarch64-unknown-linux-gnu-$tool"; \
+    done \
+ && printf '#!/bin/sh\nexec ld.lld "$@"\n' >/opt/filc-aarch64/bin/aarch64-unknown-linux-gnu-ld \
+ && chmod 0755 /opt/filc-aarch64/bin/*
+
+# Fetch upstream Fil-C library patches pinned to the same filnix commit as
+# Dockerfile.filc-appimage.
+ARG FILNIX_REV=63de00f4736c2d44e0dee9535d057b2d92bd555f
+RUN mkdir -p /opt/filc-patches \
+ && tar zxf <(curl -L "https://github.com/mbrock/filnix/archive/${FILNIX_REV}.tar.gz") \
+    --strip-components=1 -C /tmp \
+    "filnix-${FILNIX_REV}/ports/patch/openssl-3.5.9.patch" \
+    "filnix-${FILNIX_REV}/ports/patch/zlib-1.3.2.patch" \
+    "filnix-${FILNIX_REV}/ports/patch/zstd-1.5.7.patch" \
+    "filnix-${FILNIX_REV}/patches/pcre2-10.48-filc-match.patch" \
+    "filnix-${FILNIX_REV}/patches/qt6-base-filc.patch" \
+    "filnix-${FILNIX_REV}/patches/qt6-container-rotate-filc.patch" \
+    "filnix-${FILNIX_REV}/patches/qt5-forkfd-fork.patch" \
+ && mv /tmp/ports/patch/* /tmp/patches/* /opt/filc-patches/ \
+ && rm -rf /tmp/ports /tmp/patches
+
+COPY toolchain/filc-aarch64-toolchain.cmake /opt/filc-aarch64/filc-aarch64-toolchain.cmake
+COPY download/common.sh /build/download/
+
+ENV FILC_TRIPLE=aarch64-unknown-linux-gnu
+ENV FILC_SYSROOT=/opt/filc-sysroot
+ENV PATH=/opt/filc-aarch64/bin:$PATH
+ENV CC=/opt/filc-aarch64/bin/aarch64-unknown-linux-gnu-clang
+ENV CXX=/opt/filc-aarch64/bin/aarch64-unknown-linux-gnu-clang++
+ENV AR=/opt/filc-aarch64/bin/aarch64-unknown-linux-gnu-ar
+ENV RANLIB=/opt/filc-aarch64/bin/aarch64-unknown-linux-gnu-ranlib
+ENV NM=/opt/filc-aarch64/bin/aarch64-unknown-linux-gnu-nm
+ENV STRIP=/opt/filc-aarch64/bin/aarch64-unknown-linux-gnu-strip
+ENV PKG_CONFIG_LIBDIR=/opt/filc-sysroot/lib/pkgconfig:/opt/filc-sysroot/share/pkgconfig
+
+WORKDIR /src
+
+# ---------------------------------------------------------------------------
+# Stage: Core Fil-C aarch64 static libraries (zlib, zstd, pcre2, openssl)
+# ---------------------------------------------------------------------------
+FROM filc-base AS filc-core-deps
+
+RUN tar Jxf <(curl -L https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.xz) \
+ && cd zlib-1.3.2 \
+ && patch -p1 < /opt/filc-patches/zlib-1.3.2.patch \
+ && CFLAGS="-O2 -fPIC" ./configure --prefix="$FILC_SYSROOT" --static \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz) \
+ && cd zstd-1.5.7 \
+ && patch -p1 < /opt/filc-patches/zstd-1.5.7.patch \
+ && cmake \
+    -DCMAKE_TOOLCHAIN_FILE=/opt/filc-aarch64/filc-aarch64-toolchain.cmake \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$FILC_SYSROOT" \
+    -DZSTD_BUILD_SHARED=OFF \
+    -DZSTD_BUILD_PROGRAMS=OFF \
+    -GNinja \
+    -B_build \
+    build/cmake \
+ && cmake --build _build \
+ && cmake --install _build \
+ && rm -rf /src/*
+
+RUN tar jxf <(curl -L https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.48/pcre2-10.48.tar.bz2) \
+ && cd pcre2-10.48 \
+ && patch -p1 < /opt/filc-patches/pcre2-10.48-filc-match.patch \
+ && CFLAGS="-O2 -fPIC" ./configure \
+    --host="$FILC_TRIPLE" \
+    --prefix="$FILC_SYSROOT" \
+    --disable-shared \
+    --enable-static \
+    --enable-pcre2-16 \
+    --disable-jit \
+    --disable-pcre2grep-callout \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/*
+
+RUN tar zxf <(curl -L https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz) \
+ && cd openssl-3.5.9 \
+ && patch -p1 < /opt/filc-patches/openssl-3.5.9.patch \
+ && ./Configure linux-aarch64 \
+    no-asm \
+    no-shared \
+    no-tests \
+    --prefix="$FILC_SYSROOT" \
+    --libdir=lib \
+    --openssldir=/etc/ssl \
+    -fPIC \
+ && make -j"$(nproc)" \
+ && make install_sw \
+ && rm -rf /src/*
+
+# ---------------------------------------------------------------------------
+# Stage: Toxcore, codecs, SQLCipher, FFmpeg, libexif, libqrencode (Fil-C aarch64)
+# ---------------------------------------------------------------------------
+FROM filc-core-deps AS filc-deps
+
+COPY download/download_sodium.sh /build/download/
+COPY patches/sodium.patch patches/sodium-filc.patch /build/patches/
+RUN mkdir -p /src/sodium \
+ && cd /src/sodium \
+ && /build/download/download_sodium.sh \
+ && patch -p1 < /build/patches/sodium.patch \
+ && patch -p1 < /build/patches/sodium-filc.patch \
+ && ./configure \
+    --host="$FILC_TRIPLE" \
+    --prefix="$FILC_SYSROOT" \
+    --disable-asm \
+    --disable-pie \
+    --disable-shared \
+    --enable-static \
+    CFLAGS="-O3 -fPIC" \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/sodium
+
+COPY download/download_opus.sh /build/download/
+RUN mkdir -p /src/opus \
+ && cd /src/opus \
+ && /build/download/download_opus.sh \
+ && ./configure \
+    --host="$FILC_TRIPLE" \
+    --prefix="$FILC_SYSROOT" \
+    --disable-asm \
+    --disable-intrinsics \
+    --disable-rtcd \
+    --disable-shared \
+    --enable-static \
+    --disable-extra-programs \
+    --disable-doc \
+    CFLAGS="-O2 -fPIC -g0" \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/opus
+
+COPY download/download_vpx.sh /build/download/
+COPY patches/vpx.patch patches/vpx-filc.patch /build/patches/
+RUN mkdir -p /src/vpx \
+ && cd /src/vpx \
+ && /build/download/download_vpx.sh \
+ && patch -p1 < /build/patches/vpx.patch \
+ && patch -p1 < /build/patches/vpx-filc.patch \
+ && LD="$CC" CFLAGS="-O2 -fPIC" CXXFLAGS="-O2 -fPIC" ./configure \
+    --target=generic-gnu \
+    --prefix="$FILC_SYSROOT" \
+    --disable-shared \
+    --enable-static \
+    --disable-examples \
+    --disable-tools \
+    --disable-docs \
+    --disable-unit-tests \
+    --enable-pic \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/vpx
+
+COPY download/download_toxcore.sh /build/download/
+RUN mkdir -p /src/toxcore \
+ && cd /src/toxcore \
+ && /build/download/download_toxcore.sh \
+ && cmake \
+    -DCMAKE_TOOLCHAIN_FILE=/opt/filc-aarch64/filc-aarch64-toolchain.cmake \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$FILC_SYSROOT" \
+    -DBOOTSTRAP_DAEMON=OFF \
+    -DENABLE_SHARED=OFF \
+    -DENABLE_STATIC=ON \
+    -DMUST_BUILD_TOXAV=ON \
+    -GNinja \
+    -B_build \
+    . \
+ && cmake --build _build \
+ && cmake --install _build \
+ && rm -rf /src/toxcore
+
+COPY download/download_sqlcipher.sh /build/download/
+COPY patches/sqlcipher-filc.patch /build/patches/
+RUN mkdir -p /src/sqlcipher \
+ && cd /src/sqlcipher \
+ && /build/download/download_sqlcipher.sh \
+ && patch -p1 < /build/patches/sqlcipher-filc.patch \
+ && ./configure \
+    --host="$FILC_TRIPLE" \
+    --prefix="$FILC_SYSROOT" \
+    --disable-shared \
+    --enable-static \
+    --disable-tcl \
+    --with-tempstore=yes \
+    CFLAGS="-O2 -g0 -fPIC -I$FILC_SYSROOT/include -DSQLITE_HAS_CODEC -DSQLITE_EXTRA_INIT=sqlcipher_extra_init -DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown" \
+    LDFLAGS="-L$FILC_SYSROOT/lib -lcrypto" \
+ && make -j"$(nproc)" \
+ && make install \
+ && sed -e "s/^Name: SQLite$/Name: SQLCipher/" -e "s/^Libs: .*/& -lcrypto/" \
+    "$FILC_SYSROOT/lib/pkgconfig/sqlite3.pc" >"$FILC_SYSROOT/lib/pkgconfig/sqlcipher.pc" \
+ && rm -rf /src/sqlcipher
+
+COPY download/download_libexif.sh /build/download/
+RUN mkdir -p /src/exif \
+ && cd /src/exif \
+ && /build/download/download_libexif.sh \
+ && ./configure \
+    --host="$FILC_TRIPLE" \
+    --prefix="$FILC_SYSROOT" \
+    --disable-shared \
+    --enable-static \
+    --disable-docs \
+    --disable-nls \
+    CFLAGS="-O2 -fPIC" \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/exif
+
+COPY download/download_qrencode.sh /build/download/
+RUN mkdir -p /src/qrencode \
+ && cd /src/qrencode \
+ && /build/download/download_qrencode.sh \
+ && autoreconf -fi \
+ && ./configure \
+    --host="$FILC_TRIPLE" \
+    --prefix="$FILC_SYSROOT" \
+    --disable-shared \
+    --enable-static \
+    --without-png \
+    CFLAGS="-O2 -fPIC" \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/qrencode
+
+COPY download/download_ffmpeg.sh /build/download/
+COPY patches/ffmpeg-filc.patch /build/patches/
+RUN mkdir -p /src/ffmpeg \
+ && cd /src/ffmpeg \
+ && /build/download/download_ffmpeg.sh \
+ && patch -p1 < /build/patches/ffmpeg-filc.patch \
+ && ./configure \
+    --prefix="$FILC_SYSROOT" \
+    --enable-cross-compile \
+    --target-os=linux \
+    --arch=aarch64 \
+    --cc="$CC" \
+    --cxx="$CXX" \
+    --ar="$AR" \
+    --nm="$NM" \
+    --ranlib="$RANLIB" \
+    --enable-gpl \
+    --disable-shared \
+    --enable-static \
+    --disable-asm \
+    --disable-inline-asm \
+    --pkg-config=pkg-config \
+    --extra-cflags="-O2 -g0 -fPIC -D_GNU_SOURCE" \
+    --disable-debug \
+    --disable-programs \
+    --disable-protocols \
+    --disable-doc \
+    --disable-sdl2 \
+    --disable-avfilter \
+    --disable-filters \
+    --disable-iconv \
+    --disable-network \
+    --disable-muxers \
+    --disable-swresample \
+    --disable-swscale-alpha \
+    --disable-dwt \
+    --disable-lsp \
+    --disable-faan \
+    --disable-vaapi \
+    --disable-vdpau \
+    --disable-v4l2-m2m \
+    --disable-indevs \
+    --disable-outdevs \
+    --disable-vulkan \
+    --disable-zlib \
+    --disable-xlib \
+    --disable-libxcb \
+    --disable-bzlib \
+    --disable-lzma \
+    --disable-encoders \
+    --disable-decoders \
+    --disable-demuxers \
+    --disable-parsers \
+    --disable-bsfs \
+    --enable-demuxer=h264 \
+    --enable-demuxer=mjpeg \
+    --enable-parser=h264 \
+    --enable-parser=mjpeg \
+    --enable-decoder=h264 \
+    --enable-decoder=mjpeg \
+    --enable-decoder=rawvideo \
+    || (cat ffbuild/config.log && false) \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /src/ffmpeg
+
+# ---------------------------------------------------------------------------
+# Stage: Headless static Qt 6.12 (Core, Gui/QImage, Network, RemoteObjects)
+# ---------------------------------------------------------------------------
+FROM filc-core-deps AS filc-qt
+
+COPY --from=host-qt /opt/buildhome/host /opt/buildhome/host
+
+COPY download/version_qt.sh /build/download/
+COPY download/download_qtbase.sh /build/download/
+COPY patches/qtbase-filc.patch /build/patches/
+RUN mkdir -p /src/qtbase \
+ && cd /src/qtbase \
+ && MACOS_MINIMUM_SUPPORTED_VERSION="" /build/download/download_qtbase.sh \
+ && patch -p1 < /opt/filc-patches/qt6-base-filc.patch \
+ && patch -p1 < /build/patches/qtbase-filc.patch \
+ && patch -p1 < /opt/filc-patches/qt6-container-rotate-filc.patch \
+ && patch -p1 < /opt/filc-patches/qt5-forkfd-fork.patch \
+ && mkdir _build && cd _build \
+ && CXXFLAGS="-DQT_MESSAGELOGCONTEXT" ../configure \
+    -prefix /opt/filc-qt \
+    -qt-host-path /opt/buildhome/host/qt \
+    -appstore-compliant \
+    -static \
+    -release \
+    -force-asserts \
+    -no-force-debug-info \
+    -qt-doubleconversion \
+    -qt-libjpeg \
+    -qt-libpng \
+    -system-pcre \
+    -system-zlib \
+    -feature-zstd \
+    -no-widgets \
+    -no-opengl \
+    -no-xcb \
+    -no-feature-wayland \
+    -no-dbus \
+    -no-fontconfig \
+    -no-freetype \
+    -no-glib \
+    -no-icu \
+    -no-feature-androiddeployqt \
+    -no-feature-brotli \
+    -no-feature-macdeployqt \
+    -no-feature-printsupport \
+    -no-feature-qmake \
+    -no-feature-sql \
+    -openssl-linked \
+    -nomake examples \
+    -nomake tests \
+    -opensource -confirm-license \
+    -- \
+    -DCMAKE_TOOLCHAIN_FILE=/opt/filc-aarch64/filc-aarch64-toolchain.cmake \
+    -DFEATURE_version_tagging=OFF \
+    -DHAVE_LD_VERSION_SCRIPT=OFF \
+    -DFEATURE_forkfd_pidfd=OFF \
+    -DFEATURE_arm_crypto=OFF \
+    -DOPENSSL_ROOT_DIR="$FILC_SYSROOT" \
+    -DOPENSSL_USE_STATIC_LIBS=TRUE \
+    -Wno-dev \
+ && cat config.summary \
+ && cmake --build . \
+ && cmake --install . \
+ && rm -rf /src/qtbase
+
+COPY download/download_qtremoteobjects.sh /build/download/
+RUN mkdir -p /src/qtremoteobjects \
+ && cd /src/qtremoteobjects \
+ && MACOS_MINIMUM_SUPPORTED_VERSION="" /build/download/download_qtremoteobjects.sh \
+ && mkdir _build && cd _build \
+ && /opt/filc-qt/bin/qt-configure-module .. \
+    -- \
+    -DCMAKE_TOOLCHAIN_FILE=/opt/filc-aarch64/filc-aarch64-toolchain.cmake \
+    -Wno-dev \
+ && cmake --build . \
+ && cmake --install . \
+ && rm -rf /src/qtremoteobjects
+
+# ---------------------------------------------------------------------------
+# Final image: standard Android arm64 Qt 6.12 builder + Fil-C aarch64 sysroot
+# ---------------------------------------------------------------------------
+FROM ghcr.io/toktok/qtox:android-builder.arm64-v8a.release_6.12.0
+
+COPY --from=filc-base /opt/filc-aarch64 /opt/filc-aarch64
+COPY --from=filc-deps /opt/filc-sysroot /opt/filc-sysroot
+COPY --from=filc-qt /opt/filc-qt /opt/filc-qt
+
+ENV FILC_TOOLCHAIN_FILE=/opt/filc-aarch64/filc-aarch64-toolchain.cmake
+ENV FILC_SYSROOT=/opt/filc-sysroot
+ENV FILC_QT_DIR=/opt/filc-qt
+
+WORKDIR /qtox
+ENV HOME=/qtox

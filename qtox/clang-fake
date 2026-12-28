@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 # Compiles normally unless it's a file from the qtox source tree "src/".
-# For src/ files, it just creates an empty object file.
+# For src/ files, it just creates a fake object file. Linking a fake object
+# file creates a fake binary.
+import os
 import subprocess
 import sys
+
+FAKE_CONTENT = b"Nothing to see here, move along"
 
 
 def is_src_file(arg: str) -> bool:
@@ -11,6 +15,17 @@ def is_src_file(arg: str) -> bool:
 
 def has_src_file(args: list[str]) -> bool:
     return any(is_src_file(arg) for arg in args)
+
+
+def is_fake_object(arg: str) -> bool:
+    if not arg.endswith(".o") or not os.path.isfile(arg):
+        return False
+    with open(arg, "rb") as f:
+        return f.read(len(FAKE_CONTENT)) == FAKE_CONTENT
+
+
+def has_fake_object(args: list[str]) -> bool:
+    return any(is_fake_object(arg) for arg in args)
 
 
 def output_file(args: list[str]) -> str:
@@ -27,7 +42,7 @@ def real_compile(args: list[str]) -> None:
 def fake_compile(args: list[str]) -> None:
     output = output_file(args)
     with open(output, "wb") as f:
-        f.write(b"Nothing to see here, move along")
+        f.write(FAKE_CONTENT)
 
 
 def main() -> None:
@@ -35,7 +50,7 @@ def main() -> None:
         print("Usage: fake-clang <option|file> [<option|file> ...]")
         sys.exit(1)
 
-    if has_src_file(sys.argv[1:]) or "libqtox_static.a" in sys.argv[1:]:
+    if has_src_file(sys.argv[1:]) or has_fake_object(sys.argv[1:]):
         fake_compile(sys.argv[1:])
     else:
         real_compile(sys.argv[1:])

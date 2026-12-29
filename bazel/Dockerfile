@@ -8,9 +8,9 @@ COPY --from=base / /
 CMD ["/usr/sbin/init"]
 STOPSIGNAL SIGRTMIN+3
 
-# We need to know where our bash is, because we haven't set up /bin/sh yet.
-ENV NIXOS_VERSION="619c39f6eac5d1ed6b8f073a9414baf7034b2356"
-SHELL ["/nix/store/lfm00fnq66xfgbn099vqckabyl5jllz6-bash-interactive-5.3p20/bin/bash", "-o", "pipefail", "-c"]
+# /bin/bash is symlinked by arion-compose.nix so SHELL works before /usr/sbin/init creates /bin/sh.
+ENV NIXOS_VERSION="5845f98838c97f955775009bea141c8e442b692c"
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Run activation script (init knows where it is).
 RUN /usr/sbin/init || true

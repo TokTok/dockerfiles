@@ -20,8 +20,9 @@ in
       image.command = [ "/usr/sbin/init" ];
       image.contents = [
         (pkgs.runCommand "root-init" { } ''
-          mkdir -p $out/usr/sbin
+          mkdir -p $out/usr/sbin $out/bin
           ln -s ${config.nixos.build.toplevel}/init $out/usr/sbin/init
+          ln -s ${pkgs.bashInteractive}/bin/bash $out/bin/bash
         '')
       ];
       service.environment.container = "docker";

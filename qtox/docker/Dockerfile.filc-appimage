@@ -474,10 +474,12 @@ RUN mkdir -p /src/hunspell \
 # ---------------------------------------------------------------------------
 FROM build-x11 AS build-audio
 
+COPY patches/alsa-filc.patch /build/patches/
 RUN tar zxf <(curl -L https://github.com/alsa-project/alsa-lib/archive/refs/tags/v1.2.16.1.tar.gz) \
  && cd alsa-lib-1.2.16.1 \
  && patch -p1 < /opt/filc-patches/alsa-link-warning.patch \
  && patch -p1 < /opt/filc-patches/alsa-seq-unpacked-pointers.patch \
+ && patch -p1 < /build/patches/alsa-filc.patch \
  && sed -i 's/#if defined(HAVE_LIBDL) && defined(__GLIBC__) && !defined(__UCLIBC__)/& \&\& !defined(__FILC__)/' src/dlmisc.c \
  && autoreconf -fi \
  && sed -i 's/for ac_symprfx in "" "_"; do/for ac_symprfx in "pizlonated_"; do/g' configure \
@@ -701,10 +703,19 @@ RUN mkdir -p /src/qtsvg \
  && rm -rf /src/qtsvg
 
 COPY download/download_qtimageformats.sh /build/download/
-COPY build_qtimageformats.sh /build/
+COPY patches/qtimageformats-filc.patch /build/patches/
 RUN mkdir -p /src/qtimageformats \
  && cd /src/qtimageformats \
- && /build/build_qtimageformats.sh --arch "$SCRIPT_ARCH" --libtype shared \
+ && MACOS_MINIMUM_SUPPORTED_VERSION="" /build/download/download_qtimageformats.sh \
+ && patch -p1 < /build/patches/qtimageformats-filc.patch \
+ && mkdir _build && cd _build \
+ && /opt/buildhome/qt/bin/qt-configure-module .. \
+    -- \
+    -DCMAKE_FIND_ROOT_PATH=/opt/buildhome \
+    -DCMAKE_CXX_FLAGS="-DQT_MESSAGELOGCONTEXT" \
+    -Wno-dev \
+ && cmake --build . \
+ && cmake --install . \
  && rm -rf /src/qtimageformats
 
 COPY download/download_qtwayland.sh /build/download/

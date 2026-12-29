@@ -3,6 +3,9 @@ Fil-C compatibility fixes for Qt 6.12 on top of filnix's qt6-base-filc.patch:
   Qt::totally_ordered_wrapper for consumers with QT_DISABLE_DEPRECATED_BEFORE >= 6.8.
 - Avoid getauxval(AT_EXECFN) int-to-pointer cast, sigaltstack, and POSIX thread
   priority scheduling under Fil-C.
+- Avoid SSE2 inline assembly with a memory operand (+m csr) in convertDoubleTo()
+  so Fil-C falls back to Qt's portable C++ double-to-float conversion instead of
+  emitting a runtime inline-asm panic in QStringView::toFloat().
 - Reset sockAddrSize before getpeername() in QNativeSocketEnginePrivate::fetchConnectionParameters()
   so a preceding getsockname() on a long AF_UNIX path cannot leave sockAddrSize > sizeof(sa).
 
@@ -75,3 +78,15 @@ diff --git a/src/network/socket/qnativesocketengine_unix.cpp b/src/network/socke
      bool connected = ::getpeername(socketDescriptor, &sa.a, &sockAddrSize) == 0;
      if (connected) {
          qt_socket_getPortAndAddress(&sa, &peerPort, &peerAddress);
+diff --git a/src/corelib/global/qnumeric_p.h b/src/corelib/global/qnumeric_p.h
+--- a/src/corelib/global/qnumeric_p.h
++++ b/src/corelib/global/qnumeric_p.h
+@@ -302,7 +302,7 @@
+         return true;
+     }
+ 
+-#if defined(__SSE2__) && (defined(Q_CC_GNU) || __has_extension(gnu_asm))
++#if defined(__SSE2__) && (defined(Q_CC_GNU) || __has_extension(gnu_asm)) && !defined(__FILC__)
+     // The x86 CVTSD2SH instruction from SSE2 does what we want:
+     // - converts out-of-range doubles to ±infinity and sets #O
+     // - converts underflows to zero and sets #U

@@ -9,7 +9,7 @@ CMD ["/usr/sbin/init"]
 STOPSIGNAL SIGRTMIN+3
 
 # /bin/bash is symlinked by arion-compose.nix so SHELL works before /usr/sbin/init creates /bin/sh.
-ENV NIXOS_VERSION="5845f98838c97f955775009bea141c8e442b692c"
+ENV NIXOS_VERSION="f4b8fa8a823ecf1d03837dc35ddc407cd65b441e"
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Run activation script (init knows where it is).
